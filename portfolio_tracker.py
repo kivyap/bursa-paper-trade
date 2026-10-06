@@ -218,6 +218,11 @@ except Exception:
     )
     st.stop()
 
+# Owner password — gates every action that writes to the database (BUY/SELL/Reset).
+# Add APP_PASSWORD under Settings → Secrets in Streamlit Cloud. Without it, the app
+# runs in read-only mode for everyone (including you) rather than silently staying open.
+APP_PASSWORD = st.secrets.get("APP_PASSWORD")
+
 
 @st.cache_resource(show_spinner=False)
 def get_conn():
@@ -432,92 +437,125 @@ if "trade_msg" not in st.session_state:
     st.session_state.trade_msg = None
 if "fetched_price" not in st.session_state:
     st.session_state.fetched_price = None
+if "is_owner" not in st.session_state:
+    st.session_state.is_owner = False
 
-# --- Sidebar: place a trade ---
-st.sidebar.header("📝 Place a Trade")
-
-# Visible confirmation that the app is actually talking to Turso, not a local file
+# --- Sidebar: owner unlock gate ---
+# The dashboard below (Performance / Holdings / Trade History) is always visible to
+# any visitor — that's fine for a public link. But BUY/SELL/Reset write straight to
+# the shared Turso database with no other protection, so those stay locked unless
+# the correct password is entered here.
+# Connection-health check, visible to everyone — confirms this session is actually
+# writing to your persistent Turso database (not a reset in-memory fallback after a
+# Streamlit Cloud container rebuild), without exposing the hostname publicly.
 try:
     get_conn().execute("SELECT 1").fetchone()
-    db_host = TURSO_URL.replace("libsql://", "").split(".turso.io")[0]
-    st.sidebar.caption(f"🟢 Connected to Turso: `{db_host}`")
+    st.sidebar.caption("🟢 Connected to persistent storage")
 except Exception as e:
-    st.sidebar.caption(f"🔴 Turso connection failed: {e}")
+    st.sidebar.caption(f"🔴 Database connection failed: {e}")
 
-selected_display = st.sidebar.selectbox(
-    "Search Stock (Code or Name):",
-    options=SORTED_DISPLAY_LABELS,
-    index=0,
-    key="ticker_select",
-)
-selected_ticker = SEARCH_MAP[selected_display]
-stock_name = NAME_MAP[selected_ticker]
-
-current_holding = get_holding(selected_ticker)
-held_units = 0 if current_holding is None else int(current_holding['units'])
-if current_holding is not None:
-    st.sidebar.caption(
-        f"Currently holding: {held_units:,} units @ avg MYR {current_holding['avg_cost']:,.3f} "
-        f"(fee-inclusive cost basis)"
+st.sidebar.header("🔐 Owner Access")
+if not APP_PASSWORD:
+    st.sidebar.warning(
+        "No APP_PASSWORD set in Secrets — trading is locked for everyone, including "
+        "you, until you add one (Settings → Secrets → `APP_PASSWORD = \"...\"`)."
     )
+elif st.session_state.is_owner:
+    st.sidebar.success("🔓 Unlocked — you can place trades.")
+    db_host = TURSO_URL.replace("libsql://", "").split(".turso.io")[0]
+    st.sidebar.caption(f"DB host: `{db_host}`")
 else:
-    st.sidebar.caption("No current position in this stock.")
+    pw_attempt = st.sidebar.text_input("Password", type="password", key="owner_pw_input")
+    if st.sidebar.button("Unlock"):
+        if pw_attempt == APP_PASSWORD:
+            st.session_state.is_owner = True
+            st.rerun()
+        else:
+            st.sidebar.error("Incorrect password.")
+    st.sidebar.caption("Viewing is open to anyone with this link — placing trades requires the owner password.")
 
-if st.sidebar.button("📡 Fetch current quote"):
-    st.session_state.fetched_price = fetch_single_price(selected_ticker)
-    if st.session_state.fetched_price is None:
-        st.sidebar.warning("Could not fetch a quote — enter price manually.")
+st.sidebar.divider()
 
-default_price = st.session_state.fetched_price if st.session_state.fetched_price else 5.00
+if st.session_state.is_owner:
+    # --- Sidebar: place a trade (owner only) ---
+    st.sidebar.header("📝 Place a Trade")
 
-trade_action = st.sidebar.radio("Action", ["BUY", "SELL"], horizontal=True)
-price = st.sidebar.number_input(
-    f"Price for {stock_name} (MYR):", min_value=0.001, value=float(default_price), step=0.005, format="%.3f"
-)
-units = st.sidebar.number_input("Units:", min_value=1, value=100, step=100)
-st.sidebar.caption(f"= {units:,} units")
+    selected_display = st.sidebar.selectbox(
+        "Search Stock (Code or Name):",
+        options=SORTED_DISPLAY_LABELS,
+        index=0,
+        key="ticker_select",
+    )
+    selected_ticker = SEARCH_MAP[selected_display]
+    stock_name = NAME_MAP[selected_ticker]
 
-# --- Live order preview (gross value, fee, net cost/proceeds) before committing ---
-gross_value = price * units
-fee_value = gross_value * FEE_RATE
-
-preview_lines = [f"**Gross Value:** MYR {gross_value:,.2f}", f"**Est. Fee ({FEE_RATE * 100:.2f}%):** MYR {fee_value:,.2f}"]
-if trade_action == "BUY":
-    total_cost_preview = gross_value + fee_value
-    preview_lines.append(f"**Total Cost:** MYR {total_cost_preview:,.2f}")
-    if total_cost_preview > get_cash():
-        preview_lines.append(f":red[Exceeds available cash of MYR {get_cash():,.2f}]")
-else:
-    net_proceeds_preview = gross_value - fee_value
-    preview_lines.append(f"**Net Proceeds:** MYR {net_proceeds_preview:,.2f}")
+    current_holding = get_holding(selected_ticker)
+    held_units = 0 if current_holding is None else int(current_holding['units'])
     if current_holding is not None:
-        est_pnl = net_proceeds_preview - (current_holding['avg_cost'] * units)
-        pnl_tag = "green" if est_pnl >= 0 else "red"
-        preview_lines.append(f"**Est. Realized P&L:** :{pnl_tag}[MYR {est_pnl:,.2f}]")
-    if units > held_units:
-        preview_lines.append(f":red[Exceeds units held ({held_units:,})]")
-
-st.sidebar.markdown("  \n".join(preview_lines))
-
-if st.sidebar.button("✅ Execute Trade", type="primary"):
-    if trade_action == "BUY":
-        ok, msg = execute_buy(selected_ticker, price, units)
+        st.sidebar.caption(
+            f"Currently holding: {held_units:,} units @ avg MYR {current_holding['avg_cost']:,.3f} "
+            f"(fee-inclusive cost basis)"
+        )
     else:
-        ok, msg = execute_sell(selected_ticker, price, units)
-    st.session_state.trade_msg = (ok, msg)
-    st.rerun()
+        st.sidebar.caption("No current position in this stock.")
 
-if st.session_state.trade_msg:
-    ok, msg = st.session_state.trade_msg
-    (st.sidebar.success if ok else st.sidebar.error)(msg)
-    st.session_state.trade_msg = None
+    if st.sidebar.button("📡 Fetch current quote"):
+        st.session_state.fetched_price = fetch_single_price(selected_ticker)
+        if st.session_state.fetched_price is None:
+            st.sidebar.warning("Could not fetch a quote — enter price manually.")
 
-with st.sidebar.expander("⚠️ Danger Zone"):
-    confirm_reset = st.checkbox("I understand this deletes all trades and holdings")
-    if st.button("Reset Portfolio to MYR 700,000") and confirm_reset:
-        reset_portfolio()
-        st.sidebar.success("Portfolio reset.")
+    default_price = st.session_state.fetched_price if st.session_state.fetched_price else 5.00
+
+    trade_action = st.sidebar.radio("Action", ["BUY", "SELL"], horizontal=True)
+    price = st.sidebar.number_input(
+        f"Price for {stock_name} (MYR):", min_value=0.001, value=float(default_price), step=0.005, format="%.3f"
+    )
+    units = st.sidebar.number_input("Units:", min_value=1, value=100, step=100)
+    st.sidebar.caption(f"= {units:,} units")
+
+    # --- Live order preview (gross value, fee, net cost/proceeds) before committing ---
+    gross_value = price * units
+    fee_value = gross_value * FEE_RATE
+
+    preview_lines = [f"**Gross Value:** MYR {gross_value:,.2f}", f"**Est. Fee ({FEE_RATE * 100:.2f}%):** MYR {fee_value:,.2f}"]
+    if trade_action == "BUY":
+        total_cost_preview = gross_value + fee_value
+        preview_lines.append(f"**Total Cost:** MYR {total_cost_preview:,.2f}")
+        if total_cost_preview > get_cash():
+            preview_lines.append(f":red[Exceeds available cash of MYR {get_cash():,.2f}]")
+    else:
+        net_proceeds_preview = gross_value - fee_value
+        preview_lines.append(f"**Net Proceeds:** MYR {net_proceeds_preview:,.2f}")
+        if current_holding is not None:
+            est_pnl = net_proceeds_preview - (current_holding['avg_cost'] * units)
+            pnl_tag = "green" if est_pnl >= 0 else "red"
+            preview_lines.append(f"**Est. Realized P&L:** :{pnl_tag}[MYR {est_pnl:,.2f}]")
+        if units > held_units:
+            preview_lines.append(f":red[Exceeds units held ({held_units:,})]")
+
+    st.sidebar.markdown("  \n".join(preview_lines))
+
+    if st.sidebar.button("✅ Execute Trade", type="primary"):
+        if trade_action == "BUY":
+            ok, msg = execute_buy(selected_ticker, price, units)
+        else:
+            ok, msg = execute_sell(selected_ticker, price, units)
+        st.session_state.trade_msg = (ok, msg)
         st.rerun()
+
+    if st.session_state.trade_msg:
+        ok, msg = st.session_state.trade_msg
+        (st.sidebar.success if ok else st.sidebar.error)(msg)
+        st.session_state.trade_msg = None
+
+    with st.sidebar.expander("⚠️ Danger Zone"):
+        confirm_reset = st.checkbox("I understand this deletes all trades and holdings")
+        if st.button("Reset Portfolio to MYR 700,000") and confirm_reset:
+            reset_portfolio()
+            st.sidebar.success("Portfolio reset.")
+            st.rerun()
+else:
+    st.sidebar.info("👀 You're viewing in read-only mode. Enter the owner password above to place trades.")
 
 # --- Main: refresh + summary ---
 top_left, top_right = st.columns([3, 1])
