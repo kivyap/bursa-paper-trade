@@ -157,7 +157,7 @@ STOCK_POOL = [
     {'Ticker': '5338.KL', 'Name': 'PARADIGM'},
     {'Ticker': '9296.KL', 'Name': 'RCECAP'},
     {'Ticker': '0303.KL', 'Name': 'ALPHA'},
-    {'Ticker': '2658.KL', 'Name': 'AJI'},
+    {'Ticker': '0310.KL', 'Name': 'UUE'},
     {'Ticker': '5135.KL', 'Name': 'SWKPLNT'},
     {'Ticker': '0056.KL', 'Name': 'NCT'},
     {'Ticker': '4324.KL', 'Name': 'HENGYUAN'},
